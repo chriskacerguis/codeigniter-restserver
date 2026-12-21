@@ -21,8 +21,12 @@ $config['force_https'] = false;
 |
 | 'array':      Array data structure
 | 'csv':        Comma separated file
-| 'json':       Uses json_encode(). Note: If a GET query string
-|               called 'callback' is passed, then jsonp will be returned
+| 'json':       Uses json_encode()
+| 'jsonp':      JSON wrapped in the function named by the 'callback' query
+|               string parameter. Only used when explicitly requested, e.g.
+|               ?format=jsonp&callback=fn. Remove it from
+|               'rest_supported_formats' unless you need it: any website can
+|               read JSONP responses, including ones for logged in users
 | 'html'        HTML using the table library in CodeIgniter
 | 'php':        Uses var_export()
 | 'serialized':  Uses serialize()
@@ -81,6 +85,12 @@ $config['rest_message_field_name'] = 'error';
 |
 | Should we enable emulation of the request (e.g. used in Mootools request)
 |
+| When enabled, a POST request may carry a '_method' field or an
+| X-HTTP-Method-Override header to be handled as PUT, PATCH or DELETE.
+| Emulation is only honoured on POST requests. Note that a cross-site HTML
+| form can send '_method', so protect cookie/session authenticated APIs
+| against CSRF, or disable this.
+|
 */
 $config['enable_emulate_request'] = true;
 
@@ -104,13 +114,26 @@ $config['rest_realm'] = 'REST API';
 | Set to specify the REST API requires to be logged in
 |
 | FALSE     No login required
-| 'basic'   Unsecured login
-| 'digest'  More secured login
+| 'basic'   Credentials are sent in clear text: only use over HTTPS (see 'force_https')
+| 'digest'  Challenge-response login. Requires $config['encryption_key'] (in
+|           config.php) to be set, which is used to sign the nonces
 | 'session' Check for a PHP session variable. See 'auth_source' to set the
 |           authorization key
 |
 */
 $config['rest_auth'] = false;
+
+/*
+|--------------------------------------------------------------------------
+| REST Digest Nonce Lifetime
+|--------------------------------------------------------------------------
+|
+| How long, in seconds, a digest authentication nonce is accepted for. After
+| this the client is asked to retry with a fresh nonce (stale=true), which
+| browsers do without prompting the user again.
+|
+*/
+$config['rest_digest_nonce_lifetime'] = 300;
 
 /*
 |--------------------------------------------------------------------------
@@ -176,7 +199,7 @@ $config['auth_library_function'] = '';
 |           $config['auth_override_class_method']['dashboard']['*'] = 'none|digest|basic';
 |
 | Here 'deals', 'accounts' and 'dashboard' are controller names, 'view', 'insert' and 'user' are methods within. An asterisk may also be used to specify an authentication method for an entire classes methods. Ex: $config['auth_override_class_method']['dashboard']['*'] = 'basic'; (NOTE: leave off the '_get' or '_post' from the end of the method name)
-| Acceptable values are; 'none', 'digest' and 'basic'.
+| Acceptable values are; 'none', 'digest', 'basic', 'session' and 'whitelist'.
 |
 */
 // $config['auth_override_class_method']['deals']['view'] = 'none';
@@ -209,8 +232,13 @@ $config['auth_library_function'] = '';
 |
 | Array of usernames and passwords for login, if ldap is configured this is ignored
 |
+| No logins are defined by default. Add your own, with strong passwords, and
+| keep them out of version control:
+|
+|   $config['rest_valid_logins'] = ['api_user' => getenv('REST_API_PASSWORD')];
+|
 */
-$config['rest_valid_logins'] = ['admin' => '1234'];
+$config['rest_valid_logins'] = [];
 
 /*
 |--------------------------------------------------------------------------
@@ -249,7 +277,10 @@ $config['rest_handle_exceptions'] = true;
 |
 | e.g: '123.456.789.0, 987.654.32.1'
 |
-| 127.0.0.1 and 0.0.0.0 are allowed by default
+| Only the addresses listed here are allowed. 127.0.0.1 is no longer allowed
+| implicitly: add it if local callers need access, but not if the API sits
+| behind a reverse proxy on the same host (every client would then appear to
+| come from 127.0.0.1 unless $config['proxy_ips'] is set in config.php)
 |
 */
 $config['rest_ip_whitelist'] = '';
@@ -414,6 +445,10 @@ $config['rest_key_name'] = 'X-API-KEY';
 | When set to TRUE, the REST API will log actions based on the column names 'key', 'date',
 | 'time' and 'ip_address'. This is a general rule that can be overridden in the
 | $this->method array for each controller
+|
+| The logged parameters include the request headers. Credentials (Authorization,
+| Cookie, the API key header, 'password') are replaced with [REDACTED]; add more
+| names to $this->log_redacted_params in your controller if needed.
 |
 | Default table schema:
 |   CREATE TABLE `logs` (

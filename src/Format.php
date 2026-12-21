@@ -197,6 +197,11 @@ class Format
             // replace anything not alpha numeric
             $key = preg_replace('/[^a-z_\-0-9]/i', '', $key);
 
+            // an element name cannot be empty (e.g. a key made only of non-ASCII characters)
+            if ($key === '') {
+                $key = 'item';
+            }
+
             if ($key === '_attributes' && (is_array($value) || is_object($value))) {
                 $attributes = $value;
                 if (is_object($attributes)) {
@@ -258,17 +263,31 @@ class Format
         // Load the table library
         $this->_CI->load->library('table');
 
-        $this->_CI->table->set_heading($headings);
+        // The table library does not escape anything, so every heading and cell is escaped here.
+        // Otherwise any user-supplied value in the data is rendered as live HTML (XSS).
+        $this->_CI->table->set_heading(array_map([$this, '_html_cell'], $headings));
 
         foreach ($data as $row) {
-            // Suppressing the "array to string conversion" notice
-            // Keep the "evil" @ here
-            $row = @array_map('strval', $row);
-
-            $this->_CI->table->add_row($row);
+            $this->_CI->table->add_row(array_map([$this, '_html_cell'], (array) $row));
         }
 
         return $this->_CI->table->generate();
+    }
+
+    /**
+     * Convert a value to an HTML-escaped table cell.
+     *
+     * @param mixed $value
+     *
+     * @return string
+     */
+    protected function _html_cell($value)
+    {
+        if (is_array($value) || is_object($value)) {
+            $value = json_encode($value, JSON_UNESCAPED_UNICODE);
+        }
+
+        return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
     /**
@@ -371,24 +390,52 @@ class Format
             $data = $this->_data;
         }
 
-        // Get the callback parameter (if set)
-        $callback = $this->_CI->input->get('callback');
-
-        if (empty($callback) === true) {
-            return json_encode($data, JSON_UNESCAPED_UNICODE);
-        }
-
-        // We only honour a jsonp callback which are valid javascript identifiers
-        elseif (preg_match('/^[a-z_\$][a-z0-9\$_]*(\.[a-z_\$][a-z0-9\$_]*)*$/i', $callback)) {
-            // Return the data as encoded json with a callback
-            return $callback.'('.json_encode($data, JSON_UNESCAPED_UNICODE).');';
-        }
-
-        // An invalid jsonp callback function provided.
-        // Though I don't believe this should be hardcoded here
-        $data['warning'] = 'INVALID JSONP CALLBACK: '.$callback;
-
+        // Plain JSON only. Wrapping JSON in a callback here would turn every JSON endpoint into a
+        // JSONP endpoint, letting any website read authenticated responses with a <script> tag.
         return json_encode($data, JSON_UNESCAPED_UNICODE);
+    }
+
+    /**
+     * Encode data as JSONP, using the 'callback' query string parameter.
+     * Only used when the jsonp format is explicitly requested (e.g. ?format=jsonp or .jsonp).
+     *
+     * @param mixed|null $data Optional data to pass, so as to override the data passed
+     *                         to the constructor
+     *
+     * @return string JavaScript calling the callback, or plain JSON if no valid callback was given
+     */
+    public function to_jsonp($data = null)
+    {
+        if ($data === null && func_num_args() === 0) {
+            $data = $this->_data;
+        }
+
+        $json = json_encode($data, JSON_UNESCAPED_UNICODE);
+        $callback = static::jsonp_callback();
+
+        if ($callback === null) {
+            return $json;
+        }
+
+        // The leading comment stops the response being interpreted as anything but JavaScript
+        // (mitigates Rosetta Flash style attacks that abuse a controllable response prefix)
+        return '/**/'.$callback.'('.$json.');';
+    }
+
+    /**
+     * The 'callback' query string parameter, if it is a valid JavaScript identifier path.
+     *
+     * @return string|null
+     */
+    public static function jsonp_callback()
+    {
+        $callback = get_instance()->input->get('callback');
+
+        if (is_string($callback) && preg_match('/^[a-z_\$][a-z0-9\$_]*(\.[a-z_\$][a-z0-9\$_]*)*$/i', $callback)) {
+            return $callback;
+        }
+
+        return null;
     }
 
     /**
@@ -438,7 +485,23 @@ class Format
      */
     protected function _from_xml($data)
     {
-        return $data ? (array) simplexml_load_string($data, 'SimpleXMLElement', LIBXML_NOCDATA) : [];
+        if (!is_string($data) || trim($data) === '') {
+            return [];
+        }
+
+        // Request bodies come from untrusted clients: refuse any DOCTYPE, which is how external
+        // entities (XXE) and entity expansion ("billion laughs") attacks are declared
+        if (stripos($data, '<!DOCTYPE') !== false || stripos($data, '<!ENTITY') !== false) {
+            return [];
+        }
+
+        // Malformed client input should not raise PHP warnings
+        $previous = libxml_use_internal_errors(true);
+        $xml = simplexml_load_string($data, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET);
+        libxml_clear_errors();
+        libxml_use_internal_errors($previous);
+
+        return $xml === false ? [] : (array) $xml;
     }
 
     /**

@@ -2,11 +2,11 @@
 
 namespace chriskacerguis\RestServer;
 
-include 'Format.php';
+// Absolute path, so the include_path or working directory can never supply a different Format.php,
+// and _once so it does not collide with a Format class already loaded by the Composer autoloader
+require_once __DIR__.'/Format.php';
 
 use Exception;
-use RecursiveArrayIterator;
-use RecursiveIteratorIterator;
 use stdClass;
 
 defined('BASEPATH') or exit('No direct script access allowed');
@@ -213,7 +213,23 @@ class RestController extends \CI_Controller
      */
     protected $_enable_xss = false;
 
+    /**
+     * Request headers and arguments whose values are never written to the log table (case-insensitive).
+     * The configured API key header ('rest_key_name') is always redacted as well.
+     *
+     * @var array
+     */
+    protected $log_redacted_params = ['Authorization', 'Proxy-Authorization', 'Authentication', 'Cookie', 'password'];
+
     private $is_valid_request = true;
+
+    /**
+     * Set when a digest response used a correctly signed but expired nonce, so the
+     * challenge can tell the client to retry with a fresh nonce instead of re-prompting.
+     *
+     * @var bool
+     */
+    private $digest_nonce_stale = false;
 
     /**
      * Common HTTP status codes and their respective description.
@@ -433,21 +449,6 @@ class RestController extends \CI_Controller
     }
 
     /**
-     * Does the auth stuff.
-     */
-    private function do_auth($method = false)
-    {
-        // If we don't want to do auth, then just return true
-        if ($method === false) {
-            return true;
-        }
-
-        if (file_exists(__DIR__.'/auth/'.$method.'.php')) {
-            include __DIR__.'/auth/'.$method.'.php';
-        }
-    }
-
-    /**
      * @param $config_file
      */
     private function get_local_config($config_file)
@@ -617,99 +618,81 @@ class RestController extends \CI_Controller
      */
     public function response($data = null, $http_code = null, $continue = false)
     {
-        //if profiling enabled then print profiling data
-        $isProfilingEnabled = $this->config->item('enable_profiling');
-        if (!$isProfilingEnabled) {
-            ob_start();
-            // If the HTTP status is not NULL, then cast as an integer
-            if ($http_code !== null) {
-                // So as to be safe later on in the process
-                $http_code = (int) $http_code;
-            }
-
-            // Set the output as NULL by default
-            $output = null;
-
-            // If data is NULL and no HTTP status code provided, then display, error and exit
-            if ($data === null && $http_code === null) {
-                $http_code = self::HTTP_NOT_FOUND;
-            }
-
-            // If data is not NULL and a HTTP status code provided, then continue
-            elseif ($data !== null) {
-                // If the format method exists, call and return the output in that format
-                $formatter = null;
-                if ($this->format && method_exists($this->format, 'to_'.$this->response->format)) {
-                    $formatter = $this->format::factory($data);
-                } elseif (method_exists(Format::class, 'to_'.$this->response->format)) {
-                    $formatter = Format::factory($data);
-                }
-
-                if ($formatter !== null) {
-                    // CORB protection
-                    // First, get the output content.
-                    $output = $formatter->{'to_'.$this->response->format}();
-
-                    // Set the format header
-                    // Then, check if the client asked for a callback, and if the output contains this callback :
-                    if (isset($this->_get_args['callback']) && $this->response->format == 'json' && preg_match('/^'.$this->_get_args['callback'].'/', $output)) {
-                        $this->output->set_content_type($this->_supported_formats['jsonp'], strtolower($this->config->item('charset')));
-                    } else {
-                        $this->output->set_content_type($this->_supported_formats[$this->response->format], strtolower($this->config->item('charset')));
-                    }
-
-                    // An array must be parsed as a string, so as not to cause an array to string error
-                    // Json is the most appropriate form for such a data type
-                    if ($this->response->format === 'array') {
-                        $output = Format::factory($output)->{'to_json'}();
-                    }
-                } else {
-                    // If an array or object, then parse as a json, so as to be a 'string'
-                    if (is_array($data) || is_object($data)) {
-                        $data = Format::factory($data)->{'to_json'}();
-                    }
-
-                    // Format is not supported, so output the raw data as a string
-                    $output = $data;
-                }
-            }
-
-            // If not greater than zero, then set the HTTP status code as 200 by default
-            // Though perhaps 500 should be set instead, for the developer not passing a
-            // correct HTTP status code
-            $http_code > 0 || $http_code = self::HTTP_OK;
-
-            $this->output->set_status_header($http_code);
-
-            // JC: Log response code only if rest logging enabled
-            if ($this->config->item('rest_enable_logging') === true) {
-                $this->_log_response_code($http_code);
-            }
-
-            // Output the data
-            $this->output->set_output($output);
-
-            if ($continue === false) {
-                // Display the data and exit execution
-                $this->output->_display();
-                exit;
-            } else {
-                if (is_callable('fastcgi_finish_request')) {
-                    // Terminates connection and returns response to client on PHP-FPM.
-                    $this->output->_display();
-                    ob_end_flush();
-                    fastcgi_finish_request();
-                    ignore_user_abort(true);
-                } else {
-                    // Legacy compatibility.
-                    ob_end_flush();
-                }
-            }
-            ob_end_flush();
-        // Otherwise dump the output automatically
-        } else {
-            echo json_encode($data);
+        // If the HTTP status is not NULL, then cast as an integer so as to be safe later on in the process
+        if ($http_code !== null) {
+            $http_code = (int) $http_code;
         }
+
+        $output = null;
+        $format = $this->response->format ?? null;
+
+        // If data is NULL and no HTTP status code provided, then respond with a 404
+        if ($data === null && $http_code === null) {
+            $http_code = self::HTTP_NOT_FOUND;
+        } elseif ($data !== null) {
+            // If the format method exists, call and return the output in that format
+            $formatter = null;
+            if ($format !== null && $this->format && method_exists($this->format, 'to_'.$format)) {
+                $formatter = $this->format::factory($data);
+            } elseif ($format !== null && method_exists(Format::class, 'to_'.$format)) {
+                $formatter = Format::factory($data);
+            }
+
+            if ($formatter !== null) {
+                $output = $formatter->{'to_'.$format}();
+
+                // JSONP is only served as JavaScript when a valid callback was supplied; otherwise the
+                // output is plain JSON and must be labelled as such (CORB / content sniffing protection)
+                $content_type = $this->_supported_formats[$format];
+                if ($format === 'jsonp' && Format::jsonp_callback() === null) {
+                    $content_type = $this->_supported_formats['json'] ?? 'application/json';
+                }
+                $this->output->set_content_type($content_type, strtolower($this->config->item('charset')));
+
+                // An array must be parsed as a string, so as not to cause an array to string error
+                // Json is the most appropriate form for such a data type
+                if ($format === 'array') {
+                    $output = Format::factory($output)->to_json();
+                }
+            } else {
+                // If an array or object, then parse as a json, so as to be a 'string'
+                if (is_array($data) || is_object($data)) {
+                    $data = Format::factory($data)->to_json();
+                }
+
+                // Format is not supported, so output the raw data as a string
+                $output = $data;
+            }
+        }
+
+        // If not greater than zero, then set the HTTP status code as 200 by default
+        $http_code > 0 || $http_code = self::HTTP_OK;
+
+        $this->output->set_status_header($http_code);
+
+        // Stop browsers from sniffing a response into an executable or renderable type
+        $this->output->set_header('X-Content-Type-Options: nosniff');
+
+        if ($this->config->item('rest_enable_logging') === true) {
+            $this->_log_response_code($http_code);
+        }
+
+        $this->output->set_output($output);
+
+        if ($continue === false) {
+            // Display the data and stop execution. This must always exit: every authentication and
+            // authorization failure relies on response() to prevent the controller method from running
+            $this->output->_display();
+            exit;
+        }
+
+        if (is_callable('fastcgi_finish_request')) {
+            // Send the response to the client now and keep running the script (PHP-FPM only)
+            ignore_user_abort(true);
+            $this->output->_display();
+            fastcgi_finish_request();
+        }
+        // Otherwise the framework sends the buffered output once the controller method returns
     }
 
     /**
@@ -741,17 +724,19 @@ class RestController extends \CI_Controller
             // the current array pointer resides. This will generally be the first element of the array
             $content_type = (strpos($content_type, ';') !== false ? current(explode(';', $content_type)) : $content_type);
 
+            $content_type = strtolower(trim($content_type));
+
             // Check all formats against the CONTENT-TYPE header
             foreach ($this->_supported_formats as $type => $mime) {
-                // $type = format e.g. csv
-                // $mime = mime type e.g. application/csv
-
-                // If both the mime types match, then return the format
-                if ($content_type === $mime) {
+                // Only accept request bodies in formats that Format knows how to parse. This deliberately
+                // excludes PHP serialized bodies, which must never be unserialized from an untrusted client
+                if ($content_type === $mime && method_exists(Format::class, '_from_'.$type)) {
                     return $type;
                 }
             }
         }
+
+        return null;
     }
 
     /**
@@ -785,7 +770,7 @@ class RestController extends \CI_Controller
         }
 
         // Get the format parameter named as 'format'
-        if (isset($this->_get_args['format'])) {
+        if (isset($this->_get_args['format']) && is_string($this->_get_args['format'])) {
             $format = strtolower($this->_get_args['format']);
 
             if (isset($this->_supported_formats[$format]) === true) {
@@ -836,16 +821,15 @@ class RestController extends \CI_Controller
         // Declare a variable to store the method
         $method = null;
 
-        // Determine whether the 'enable_emulate_request' setting is enabled
-        if ($this->config->item('enable_emulate_request') === true) {
+        // Method emulation is only honoured on POST requests. Allowing it on GET would let a plain link
+        // or image tag issue a PUT/PATCH/DELETE, and a safe method must never become an unsafe one
+        if ($this->config->item('enable_emulate_request') === true && $this->input->method() === 'post') {
             $method = $this->input->post('_method');
             if ($method === null) {
                 $method = $this->input->server('HTTP_X_HTTP_METHOD_OVERRIDE');
             }
 
-            if ($method !== null) {
-                $method = strtolower($method);
-            }
+            $method = is_string($method) ? strtolower(trim($method)) : null;
         }
 
         if (empty($method)) {
@@ -875,7 +859,10 @@ class RestController extends \CI_Controller
         $this->rest->ignore_limits = false;
 
         // Find the key from server or arguments
-        if ($key = isset($this->_args[$api_key_variable]) ? $this->_args[$api_key_variable] : $this->input->server($key_name)) {
+        $key = isset($this->_args[$api_key_variable]) ? $this->_args[$api_key_variable] : $this->input->server($key_name);
+
+        // A key must be a non-empty string; arrays (e.g. ?X-API-KEY[]=a) would otherwise reach the query builder
+        if (is_string($key) && $key !== '') {
             $this->rest->key = $key;
 
             if (!($row = $this->rest->db->where($this->config->item('rest_key_column'), $key)->get($this->config->item('rest_keys_table'))->row())) {
@@ -965,6 +952,8 @@ class RestController extends \CI_Controller
      */
     protected function _log_request($authorized = false)
     {
+        $params = $this->_redact_log_params($this->_args);
+
         // Insert the request into the log table
         $is_inserted = $this->rest->db
             ->insert(
@@ -972,7 +961,7 @@ class RestController extends \CI_Controller
                 [
                     'uri'        => $this->uri->uri_string(),
                     'method'     => $this->request->method,
-                    'params'     => $this->_args ? ($this->config->item('rest_logs_json_params') === true ? json_encode($this->_args) : serialize($this->_args)) : null,
+                    'params'     => $params ? ($this->config->item('rest_logs_json_params') === true ? json_encode($params) : serialize($params)) : null,
                     'api_key'    => isset($this->rest->key) ? $this->rest->key : '',
                     'ip_address' => $this->input->ip_address(),
                     'time'       => time(),
@@ -984,6 +973,35 @@ class RestController extends \CI_Controller
         $this->_insert_id = $this->rest->db->insert_id();
 
         return $is_inserted;
+    }
+
+    /**
+     * Replace credentials in the request arguments before they are written to the log table.
+     * The arguments include every request header, so without this the logs would store
+     * Basic auth credentials, session cookies and API keys in plain text.
+     *
+     * @param array $params The combined request arguments
+     *
+     * @return array The arguments with sensitive values replaced
+     */
+    protected function _redact_log_params($params)
+    {
+        if (!is_array($params)) {
+            return $params;
+        }
+
+        $sensitive = array_map('strtolower', array_merge(
+            $this->log_redacted_params,
+            [(string) $this->config->item('rest_key_name')]
+        ));
+
+        foreach ($params as $name => $value) {
+            if (in_array(strtolower((string) $name), $sensitive, true)) {
+                $params[$name] = '[REDACTED]';
+            }
+        }
+
+        return $params;
     }
 
     /**
@@ -1091,160 +1109,58 @@ class RestController extends \CI_Controller
      */
     protected function _auth_override_check()
     {
-        // Assign the class/method auth type override array from the config
-        $auth_override_class_method = $this->config->item('auth_override_class_method');
+        $class = $this->router->class;
+        $method = $this->router->method;
+        $http_method = $this->request->method;
 
-        // Check to see if the override array is even populated
-        if (!empty($auth_override_class_method)) {
-            // Check for wildcard flag for rules for classes
-            if (!empty($auth_override_class_method[$this->router->class]['*'])) { // Check for class overrides
-                // No auth override found, prepare nothing but send back a TRUE override flag
-                if ($auth_override_class_method[$this->router->class]['*'] === 'none') {
-                    return true;
-                }
+        $by_method = $this->config->item('auth_override_class_method');
+        $by_http_method = $this->config->item('auth_override_class_method_http');
 
-                // Basic auth override found, prepare basic
-                if ($auth_override_class_method[$this->router->class]['*'] === 'basic') {
-                    $this->_prepare_basic_auth();
+        // The first recognised override wins, checked in this order (same order as previous releases)
+        $candidates = [
+            $by_method[$class]['*'] ?? null,
+            $by_method[$class][$method] ?? null,
+            $by_http_method[$class]['*'][$http_method] ?? null,
+            $by_http_method[$class][$method][$http_method] ?? null,
+        ];
 
-                    return true;
-                }
-
-                // Digest auth override found, prepare digest
-                if ($auth_override_class_method[$this->router->class]['*'] === 'digest') {
-                    $this->_prepare_digest_auth();
-
-                    return true;
-                }
-
-                // Session auth override found, check session
-                if ($auth_override_class_method[$this->router->class]['*'] === 'session') {
-                    $this->_check_php_session();
-
-                    return true;
-                }
-
-                // Whitelist auth override found, check client's ip against config whitelist
-                if ($auth_override_class_method[$this->router->class]['*'] === 'whitelist') {
-                    $this->_check_whitelist_auth();
-
-                    return true;
-                }
-            }
-
-            // Check to see if there's an override value set for the current class/method being called
-            if (!empty($auth_override_class_method[$this->router->class][$this->router->method])) {
-                // None auth override found, prepare nothing but send back a TRUE override flag
-                if ($auth_override_class_method[$this->router->class][$this->router->method] === 'none') {
-                    return true;
-                }
-
-                // Basic auth override found, prepare basic
-                if ($auth_override_class_method[$this->router->class][$this->router->method] === 'basic') {
-                    $this->_prepare_basic_auth();
-
-                    return true;
-                }
-
-                // Digest auth override found, prepare digest
-                if ($auth_override_class_method[$this->router->class][$this->router->method] === 'digest') {
-                    $this->_prepare_digest_auth();
-
-                    return true;
-                }
-
-                // Session auth override found, check session
-                if ($auth_override_class_method[$this->router->class][$this->router->method] === 'session') {
-                    $this->_check_php_session();
-
-                    return true;
-                }
-
-                // Whitelist auth override found, check client's ip against config whitelist
-                if ($auth_override_class_method[$this->router->class][$this->router->method] === 'whitelist') {
-                    $this->_check_whitelist_auth();
-
-                    return true;
-                }
+        foreach ($candidates as $auth_type) {
+            if (!empty($auth_type) && $this->_apply_auth_override($auth_type)) {
+                return true;
             }
         }
 
-        // Assign the class/method/HTTP-method auth type override array from the config
-        $auth_override_class_method_http = $this->config->item('auth_override_class_method_http');
+        return false;
+    }
 
-        // Check to see if the override array is even populated
-        if (!empty($auth_override_class_method_http)) {
-            // check for wildcard flag for rules for classes
-            if (!empty($auth_override_class_method_http[$this->router->class]['*'][$this->request->method])) {
-                // None auth override found, prepare nothing but send back a TRUE override flag
-                if ($auth_override_class_method_http[$this->router->class]['*'][$this->request->method] === 'none') {
-                    return true;
-                }
+    /**
+     * Run the authentication check for an override value from the config.
+     *
+     * @param string $auth_type One of 'none', 'basic', 'digest', 'session' or 'whitelist'
+     *
+     * @return bool TRUE if the value is a known override and was applied; otherwise, FALSE
+     */
+    private function _apply_auth_override($auth_type)
+    {
+        switch ($auth_type) {
+            case 'none':
+                return true;
+            case 'basic':
+                $this->_prepare_basic_auth();
 
-                // Basic auth override found, prepare basic
-                if ($auth_override_class_method_http[$this->router->class]['*'][$this->request->method] === 'basic') {
-                    $this->_prepare_basic_auth();
+                return true;
+            case 'digest':
+                $this->_prepare_digest_auth();
 
-                    return true;
-                }
+                return true;
+            case 'session':
+                $this->_check_php_session();
 
-                // Digest auth override found, prepare digest
-                if ($auth_override_class_method_http[$this->router->class]['*'][$this->request->method] === 'digest') {
-                    $this->_prepare_digest_auth();
+                return true;
+            case 'whitelist':
+                $this->_check_whitelist_auth();
 
-                    return true;
-                }
-
-                // Session auth override found, check session
-                if ($auth_override_class_method_http[$this->router->class]['*'][$this->request->method] === 'session') {
-                    $this->_check_php_session();
-
-                    return true;
-                }
-
-                // Whitelist auth override found, check client's ip against config whitelist
-                if ($auth_override_class_method_http[$this->router->class]['*'][$this->request->method] === 'whitelist') {
-                    $this->_check_whitelist_auth();
-
-                    return true;
-                }
-            }
-
-            // Check to see if there's an override value set for the current class/method/HTTP-method being called
-            if (!empty($auth_override_class_method_http[$this->router->class][$this->router->method][$this->request->method])) {
-                // None auth override found, prepare nothing but send back a TRUE override flag
-                if ($auth_override_class_method_http[$this->router->class][$this->router->method][$this->request->method] === 'none') {
-                    return true;
-                }
-
-                // Basic auth override found, prepare basic
-                if ($auth_override_class_method_http[$this->router->class][$this->router->method][$this->request->method] === 'basic') {
-                    $this->_prepare_basic_auth();
-
-                    return true;
-                }
-
-                // Digest auth override found, prepare digest
-                if ($auth_override_class_method_http[$this->router->class][$this->router->method][$this->request->method] === 'digest') {
-                    $this->_prepare_digest_auth();
-
-                    return true;
-                }
-
-                // Session auth override found, check session
-                if ($auth_override_class_method_http[$this->router->class][$this->router->method][$this->request->method] === 'session') {
-                    $this->_check_php_session();
-
-                    return true;
-                }
-
-                // Whitelist auth override found, check client's ip against config whitelist
-                if ($auth_override_class_method_http[$this->router->class][$this->router->method][$this->request->method] === 'whitelist') {
-                    $this->_check_whitelist_auth();
-
-                    return true;
-                }
-            }
+                return true;
         }
 
         return false;
@@ -1257,10 +1173,9 @@ class RestController extends \CI_Controller
      */
     protected function _parse_get()
     {
-        // Merge both the URI segments and query parameters
-        if(! empty($this->_get_args) && ! empty($this->_query_args)){
-            $this->_get_args = array_merge($this->_get_args, $this->_query_args);
-        }
+        // Merge both the URI segments and query parameters. This must happen even when there are no
+        // URI segment arguments, otherwise $this->get('id') ignores ?id=1 on a plain /api/users URL
+        $this->_get_args = array_merge($this->_get_args, (array) $this->_query_args);
     }
 
     /**
@@ -1284,11 +1199,9 @@ class RestController extends \CI_Controller
      */
     protected function _parse_put()
     {
+        // A formatted body is converted to an array by the constructor once the format is known
         if ($this->request->format) {
             $this->request->body = $this->input->raw_input_stream;
-            if ($this->request->format === 'json') {
-                $this->_put_args = json_decode($this->input->raw_input_stream);
-            }
         } elseif ($this->input->method() === 'put') {
             // If no file type is provided, then there are probably just arguments
             $this->_put_args = $this->input->input_stream();
@@ -1303,7 +1216,7 @@ class RestController extends \CI_Controller
     protected function _parse_head()
     {
         // Parse the HEAD variables
-        parse_str(parse_url($this->input->server('REQUEST_URI'), PHP_URL_QUERY), $head);
+        parse_str((string) parse_url((string) $this->input->server('REQUEST_URI'), PHP_URL_QUERY), $head);
 
         // Merge both the URI segments and HEAD params
         $this->_head_args = array_merge($this->_head_args, $head);
@@ -1317,7 +1230,7 @@ class RestController extends \CI_Controller
     protected function _parse_options()
     {
         // Parse the OPTIONS variables
-        parse_str(parse_url($this->input->server('REQUEST_URI'), PHP_URL_QUERY), $options);
+        parse_str((string) parse_url((string) $this->input->server('REQUEST_URI'), PHP_URL_QUERY), $options);
 
         // Merge both the URI segments and OPTIONS params
         $this->_options_args = array_merge($this->_options_args, $options);
@@ -1359,7 +1272,7 @@ class RestController extends \CI_Controller
      */
     protected function _parse_query()
     {
-        $this->_query_args = $this->input->get();
+        $this->_query_args = (array) $this->input->get();
     }
 
     // INPUT FUNCTION --------------------------------------------------------------
@@ -1430,11 +1343,8 @@ class RestController extends \CI_Controller
     public function post($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            foreach (new RecursiveIteratorIterator(new RecursiveArrayIterator($this->_post_args), RecursiveIteratorIterator::CATCH_GET_CHILD) as $key => $value) {
-                $this->_post_args[$key] = $this->_xss_clean($this->_post_args[$key], $xss_clean);
-            }
-
-            return $this->_post_args;
+            // xss_clean() walks nested arrays itself; the stored arguments are left untouched
+            return $this->_xss_clean($this->_post_args, $xss_clean);
         }
 
         return isset($this->_post_args[$key]) ? $this->_xss_clean($this->_post_args[$key], $xss_clean) : null;
@@ -1516,10 +1426,10 @@ class RestController extends \CI_Controller
      * Sanitizes data so that Cross Site Scripting Hacks can be
      * prevented.
      *
-     * @param string $value     Input data
-     * @param bool   $xss_clean Whether to apply XSS filtering
+     * @param string|array $value     Input data
+     * @param bool|null    $xss_clean Whether to apply XSS filtering
      *
-     * @return string
+     * @return string|array
      */
     protected function _xss_clean($value, $xss_clean)
     {
@@ -1552,8 +1462,16 @@ class RestController extends \CI_Controller
      */
     protected function _perform_ldap_auth($username = '', $password = null)
     {
-        if (empty($username)) {
+        if (!is_string($username) || $username === '') {
             log_message('debug', 'LDAP Auth: failure, empty username');
+
+            return false;
+        }
+
+        // An empty password makes ldap_bind() perform an "unauthenticated bind" (RFC 4513 5.1.2),
+        // which many directory servers report as a success. Never let it through.
+        if (!is_string($password) || $password === '') {
+            log_message('debug', 'LDAP Auth: failure, empty password');
 
             return false;
         }
@@ -1575,54 +1493,42 @@ class RestController extends \CI_Controller
 
         // Connect to the ldap server
         $ldapconn = ldap_connect($ldap['host'], $ldap['port']);
-        if ($ldapconn) {
-            log_message('debug', 'Setting timeout to '.$ldap['timeout'].' seconds');
-
-            ldap_set_option($ldapconn, LDAP_OPT_NETWORK_TIMEOUT, $ldap['timeout']);
-
-            log_message('debug', 'LDAP Auth: Binding to '.$ldap['host'].' with dn '.$ldap['rdn']);
-
-            // Binding to the ldap server
-            $ldapbind = ldap_bind($ldapconn, $ldap['rdn'], $ldap['pass']);
-
-            // Verify the binding
-            if ($ldapbind === false) {
-                log_message('error', 'LDAP Auth: bind was unsuccessful');
-
-                return false;
-            }
-
-            log_message('debug', 'LDAP Auth: bind successful');
-        }
-
-        // Search for user
-        if (($res_id = ldap_search($ldapconn, $ldap['basedn'], "uid=$username")) === false) {
-            log_message('error', 'LDAP Auth: User '.$username.' not found in search');
+        if (!$ldapconn) {
+            log_message('error', 'LDAP Auth: could not connect to '.$ldap['host']);
 
             return false;
         }
 
-        if (ldap_count_entries($ldapconn, $res_id) !== 1) {
-            log_message('error', 'LDAP Auth: Failure, username '.$username.'found more than once');
+        log_message('debug', 'Setting timeout to '.$ldap['timeout'].' seconds');
+
+        ldap_set_option($ldapconn, LDAP_OPT_NETWORK_TIMEOUT, $ldap['timeout']);
+
+        log_message('debug', 'LDAP Auth: Binding to '.$ldap['host'].' with dn '.$ldap['rdn']);
+
+        // Binding to the ldap server with the service account
+        if (@ldap_bind($ldapconn, $ldap['rdn'], $ldap['pass']) === false) {
+            log_message('error', 'LDAP Auth: bind was unsuccessful');
+            ldap_close($ldapconn);
 
             return false;
         }
 
-        if (($entry_id = ldap_first_entry($ldapconn, $res_id)) === false) {
-            log_message('error', 'LDAP Auth: Failure, entry of search result could not be fetched');
+        log_message('debug', 'LDAP Auth: bind successful');
+
+        // Escape the username so it cannot inject filter syntax such as wildcards or extra clauses
+        $filter = 'uid='.ldap_escape($username, '', LDAP_ESCAPE_FILTER);
+
+        $user_dn = $this->_ldap_find_user_dn($ldapconn, $ldap['basedn'], $filter);
+        if ($user_dn === null) {
+            ldap_close($ldapconn);
 
             return false;
         }
 
-        if (($user_dn = ldap_get_dn($ldapconn, $entry_id)) === false) {
-            log_message('error', 'LDAP Auth: Failure, user-dn could not be fetched');
-
-            return false;
-        }
-
-        // User found, could not authenticate as user
-        if (($link_id = ldap_bind($ldapconn, $user_dn, $password)) === false) {
+        // User found, now authenticate as that user
+        if (@ldap_bind($ldapconn, $user_dn, $password) === false) {
             log_message('error', 'LDAP Auth: Failure, username/password did not match: '.$user_dn);
+            ldap_close($ldapconn);
 
             return false;
         }
@@ -1634,6 +1540,44 @@ class RestController extends \CI_Controller
         ldap_close($ldapconn);
 
         return true;
+    }
+
+    /**
+     * Find the distinguished name of the single entry matching an (already escaped) LDAP filter.
+     *
+     * @param resource|\LDAP\Connection $ldapconn
+     * @param string                    $basedn
+     * @param string                    $filter
+     *
+     * @return string|null The DN, or NULL if there is not exactly one match
+     */
+    private function _ldap_find_user_dn($ldapconn, $basedn, $filter)
+    {
+        if (($res_id = ldap_search($ldapconn, $basedn, $filter)) === false) {
+            log_message('error', 'LDAP Auth: search failed for '.$filter);
+
+            return null;
+        }
+
+        if (ldap_count_entries($ldapconn, $res_id) !== 1) {
+            log_message('error', 'LDAP Auth: Failure, '.$filter.' did not match exactly one entry');
+
+            return null;
+        }
+
+        if (($entry_id = ldap_first_entry($ldapconn, $res_id)) === false) {
+            log_message('error', 'LDAP Auth: Failure, entry of search result could not be fetched');
+
+            return null;
+        }
+
+        if (($user_dn = ldap_get_dn($ldapconn, $entry_id)) === false) {
+            log_message('error', 'LDAP Auth: Failure, user-dn could not be fetched');
+
+            return null;
+        }
+
+        return $user_dn;
     }
 
     /**
@@ -1677,27 +1621,48 @@ class RestController extends \CI_Controller
     /**
      * Check if the user is logged in.
      *
-     * @param string      $username The user's name
-     * @param bool|string $password The user's password
+     * Digest authentication calls this with $password === TRUE and expects back the stored
+     * md5(username:realm:password) hash for the user, or FALSE if the user is unknown.
      *
-     * @return bool
+     * @param string      $username The user's name
+     * @param bool|string $password The user's password, or TRUE for a digest lookup
+     *
+     * @return bool|string
      */
     protected function _check_login($username = null, $password = false)
     {
-        if (empty($username)) {
+        if (!is_string($username) || $username === '') {
             return false;
         }
 
-        $auth_source = strtolower($this->config->item('auth_source'));
-        $rest_auth = strtolower($this->config->item('rest_auth'));
-        $valid_logins = $this->config->item('rest_valid_logins');
+        $auth_source = strtolower((string) $this->config->item('auth_source'));
+        $valid_logins = (array) $this->config->item('rest_valid_logins');
 
-        if (!$this->config->item('auth_source') && $rest_auth === 'digest') {
-            // For digest we do not have a password passed as argument
-            return md5($username.':'.$this->config->item('rest_realm').':'.(isset($valid_logins[$username]) ? $valid_logins[$username] : ''));
+        if ($password === true) {
+            // Digest: there is no password, only a lookup of the stored HA1 for this user
+            if ($auth_source === 'library') {
+                log_message('debug', "Performing Library digest lookup for $username");
+
+                return $this->_perform_library_auth($username, true);
+            }
+
+            if ($auth_source === 'ldap') {
+                // LDAP cannot provide md5(username:realm:password), so digest cannot be verified
+                log_message('error', 'Digest authentication is not supported with auth_source "ldap"');
+
+                return false;
+            }
+
+            // An unknown user must fail. Hashing an empty password for them would let anyone
+            // authenticate as a non-existent user with a blank password.
+            if (!isset($valid_logins[$username]) || !is_string($valid_logins[$username])) {
+                return false;
+            }
+
+            return md5($username.':'.$this->config->item('rest_realm').':'.$valid_logins[$username]);
         }
 
-        if ($password === false) {
+        if (!is_string($password)) {
             return false;
         }
 
@@ -1713,15 +1678,12 @@ class RestController extends \CI_Controller
             return $this->_perform_library_auth($username, $password);
         }
 
-        if (array_key_exists($username, $valid_logins) === false) {
+        if (!isset($valid_logins[$username]) || !is_string($valid_logins[$username])) {
             return false;
         }
 
-        if ($valid_logins[$username] !== $password) {
-            return false;
-        }
-
-        return true;
+        // Constant-time comparison, so response timing does not reveal the password
+        return hash_equals($valid_logins[$username], $password);
     }
 
     /**
@@ -1771,12 +1733,12 @@ class RestController extends \CI_Controller
         $password = null;
         if ($username !== null) {
             $password = $this->input->server('PHP_AUTH_PW');
-        } elseif ($http_auth !== null) {
-            // If the authentication header is set as basic, then extract the username and password from
-            // HTTP_AUTHORIZATION e.g. my_username:my_password. This is passed in the .htaccess file
-            if (strpos(strtolower($http_auth), 'basic') === 0) {
-                // Search online for HTTP_AUTHORIZATION workaround to explain what this is doing
-                list($username, $password) = explode(':', base64_decode(substr($this->input->server('HTTP_AUTHORIZATION'), 6)));
+        } elseif ($http_auth !== null && stripos($http_auth, 'basic ') === 0) {
+            // Some servers (e.g. CGI) do not populate PHP_AUTH_USER, so decode the header ourselves.
+            // Split on the first colon only: the password itself may contain colons (RFC 7617)
+            $credentials = explode(':', (string) base64_decode(substr($http_auth, 6), true), 2);
+            if (count($credentials) === 2) {
+                list($username, $password) = $credentials;
             }
         }
 
@@ -1803,38 +1765,148 @@ class RestController extends \CI_Controller
         $digest_string = $this->input->server('PHP_AUTH_DIGEST');
         if ($digest_string === null) {
             $digest_string = $this->input->server('HTTP_AUTHORIZATION');
+            if (is_string($digest_string) && stripos($digest_string, 'digest ') === 0) {
+                $digest_string = substr($digest_string, 7);
+            }
         }
 
-        $unique_id = uniqid();
-
-        // The $_SESSION['error_prompted'] variable is used to ask the password
-        // again if none given or if the user enters wrong auth information
-        if (empty($digest_string)) {
-            $this->_force_login($unique_id);
+        // Ask for credentials if none were given
+        if (!is_string($digest_string) || $digest_string === '') {
+            $this->_force_login($this->_create_digest_nonce());
         }
 
-        // We need to retrieve authentication data from the $digest_string variable
-        $matches = [];
-        preg_match_all('@(username|nonce|uri|nc|cnonce|qop|response)=[\'"]?([^\'",]+)@', $digest_string, $matches);
-        $digest = (empty($matches[1]) || empty($matches[2])) ? [] : array_combine($matches[1], $matches[2]);
+        $digest = $this->_parse_digest_header($digest_string);
 
-        // For digest authentication the library function should return already stored md5(username:restrealm:password) for that username see rest.php::auth_library_function config
-        $username = $this->_check_login($digest['username'], true);
-        if (isset($digest['username']) === false || $username === false) {
-            $this->_force_login($unique_id);
+        // Every field used below must be present, and only qop=auth is supported
+        foreach (['username', 'nonce', 'uri', 'nc', 'cnonce', 'qop', 'response'] as $field) {
+            if (!isset($digest[$field]) || $digest[$field] === '') {
+                $this->_force_login($this->_create_digest_nonce());
+            }
         }
 
-        $md5 = md5(strtoupper($this->request->method).':'.$digest['uri']);
-        $valid_response = md5($username.':'.$digest['nonce'].':'.$digest['nc'].':'.$digest['cnonce'].':'.$digest['qop'].':'.$md5);
+        if ($digest['qop'] !== 'auth') {
+            $this->_force_login($this->_create_digest_nonce());
+        }
 
-        // Check if the string don't compare (case-insensitive)
-        if (strcasecmp($digest['response'], $valid_response) !== 0) {
-            // Display an error response
+        // The nonce must be one this server issued, and recently. Without this check a captured
+        // Authorization header could be replayed forever.
+        $nonce_status = $this->_check_digest_nonce($digest['nonce']);
+        if ($nonce_status !== 'valid') {
+            $this->digest_nonce_stale = ($nonce_status === 'stale');
+            $this->_force_login($this->_create_digest_nonce());
+        }
+
+        // The signed uri must be the one actually requested, otherwise a response captured for one
+        // endpoint could be replayed against another
+        if ($digest['uri'] !== (string) $this->input->server('REQUEST_URI')) {
+            $this->_force_login($this->_create_digest_nonce());
+        }
+
+        // For digest authentication the library function should return already stored md5(username:restrealm:password)
+        // for that username, see rest.php::auth_library_function config
+        $ha1 = $this->_check_login($digest['username'], true);
+        if (!is_string($ha1) || !preg_match('/^[0-9a-f]{32}$/i', $ha1)) {
+            $this->_force_login($this->_create_digest_nonce());
+        }
+
+        $ha2 = md5(strtoupper($this->request->method).':'.$digest['uri']);
+        $valid_response = md5(strtolower($ha1).':'.$digest['nonce'].':'.$digest['nc'].':'.$digest['cnonce'].':'.$digest['qop'].':'.$ha2);
+
+        // Constant-time comparison of the expected and supplied responses
+        if (!hash_equals($valid_response, strtolower($digest['response']))) {
             $this->response([
                 $this->config->item('rest_status_field_name')  => false,
                 $this->config->item('rest_message_field_name') => $this->lang->line('text_rest_invalid_credentials'),
             ], self::HTTP_UNAUTHORIZED);
         }
+    }
+
+    /**
+     * Parse the parameters of a Digest Authorization header.
+     *
+     * @param string $digest_string e.g. username="admin", nonce="...", uri="/api/users"
+     *
+     * @return array Parameter name => value; the first occurrence of a name wins
+     */
+    protected function _parse_digest_header($digest_string)
+    {
+        $matches = [];
+        preg_match_all('@(\w+)\s*=\s*(?:"((?:[^"\\\\]|\\\\.)*)"|([^\s,]*))@', $digest_string, $matches, PREG_SET_ORDER);
+
+        $digest = [];
+        foreach ($matches as $match) {
+            $name = strtolower($match[1]);
+            if (!isset($digest[$name])) {
+                // Quoted values may contain escaped characters, e.g. \" inside a username
+                $digest[$name] = isset($match[3]) && $match[3] !== '' ? $match[3] : preg_replace('/\\\\(.)/s', '$1', $match[2]);
+            }
+        }
+
+        return $digest;
+    }
+
+    /**
+     * The key used to sign digest nonces, derived from CodeIgniter's encryption_key.
+     *
+     * @return string|null NULL when no encryption_key is configured
+     */
+    private function _digest_nonce_key()
+    {
+        $encryption_key = (string) $this->config->item('encryption_key');
+        if ($encryption_key === '') {
+            return null;
+        }
+
+        return hash_hmac('sha256', 'rest-server-digest-nonce', $encryption_key, true);
+    }
+
+    /**
+     * Create a nonce for a digest challenge: an issue time signed with a server-side key, so it
+     * can be verified later without storing state.
+     *
+     * @return string
+     */
+    protected function _create_digest_nonce()
+    {
+        $key = $this->_digest_nonce_key();
+        if ($key === null) {
+            // Without a key a nonce cannot be verified, so digest authentication fails closed
+            log_message('error', 'Digest authentication requires $config[\'encryption_key\'] to be set');
+
+            return bin2hex(random_bytes(16));
+        }
+
+        $issued = (string) time();
+        $random = bin2hex(random_bytes(8));
+
+        return $issued.'.'.$random.'.'.hash_hmac('sha256', $issued.'.'.$random, $key);
+    }
+
+    /**
+     * Verify a nonce returned by the client.
+     *
+     * @param string $nonce
+     *
+     * @return string 'valid', 'stale' (signed by us but expired) or 'invalid'
+     */
+    protected function _check_digest_nonce($nonce)
+    {
+        $key = $this->_digest_nonce_key();
+        $parts = explode('.', $nonce);
+
+        if ($key === null || count($parts) !== 3 || !ctype_digit($parts[0])) {
+            return 'invalid';
+        }
+
+        list($issued, $random, $signature) = $parts;
+        if (!hash_equals(hash_hmac('sha256', $issued.'.'.$random, $key), $signature)) {
+            return 'invalid';
+        }
+
+        $lifetime = (int) ($this->config->item('rest_digest_nonce_lifetime') ?: 300);
+        $age = time() - (int) $issued;
+
+        return ($age >= 0 && $age <= $lifetime) ? 'valid' : 'stale';
     }
 
     /**
@@ -1844,11 +1916,8 @@ class RestController extends \CI_Controller
      */
     protected function _check_blacklist_auth()
     {
-        // Match an ip address in a blacklist e.g. 127.0.0.0, 0.0.0.0
-        $pattern = sprintf('/(?:,\s*|^)\Q%s\E(?=,\s*|$)/m', $this->input->ip_address());
-
-        // Returns 1, 0 or FALSE (on error only). Therefore implicitly convert 1 to TRUE
-        if (preg_match($pattern, $this->config->item('rest_ip_blacklist'))) {
+        // Same parsing as the whitelist, so stray whitespace in the config cannot cause a miss
+        if (in_array($this->input->ip_address(), $this->_parse_ip_list($this->config->item('rest_ip_blacklist')), true)) {
             // Display an error response
             $this->response([
                 $this->config->item('rest_status_field_name')  => false,
@@ -1864,22 +1933,33 @@ class RestController extends \CI_Controller
      */
     protected function _check_whitelist_auth()
     {
-        $whitelist = explode(',', $this->config->item('rest_ip_whitelist'));
+        // Only addresses listed in the config are allowed. 0.0.0.0 (what CodeIgniter reports for an
+        // invalid client address) and 127.0.0.1 (every client, behind a local reverse proxy) are no
+        // longer added implicitly; list 127.0.0.1 explicitly if local callers need access.
+        $whitelist = $this->_parse_ip_list($this->config->item('rest_ip_whitelist'));
 
-        array_push($whitelist, '127.0.0.1', '0.0.0.0');
-
-        foreach ($whitelist as &$ip) {
-            // As $ip is a reference, trim leading and trailing whitespace, then store the new value
-            // using the reference
-            $ip = trim($ip);
-        }
-
-        if (in_array($this->input->ip_address(), $whitelist) === false) {
+        if (in_array($this->input->ip_address(), $whitelist, true) === false) {
             $this->response([
                 $this->config->item('rest_status_field_name')  => false,
                 $this->config->item('rest_message_field_name') => $this->lang->line('text_rest_ip_unauthorized'),
             ], self::HTTP_UNAUTHORIZED);
         }
+    }
+
+    /**
+     * Turn a comma separated list of IP addresses from the config into an array.
+     *
+     * @param string|array|null $list e.g. '10.0.0.1, 10.0.0.2'
+     *
+     * @return array
+     */
+    protected function _parse_ip_list($list)
+    {
+        if (!is_array($list)) {
+            $list = explode(',', (string) $list);
+        }
+
+        return array_values(array_filter(array_map('trim', $list), 'strlen'));
     }
 
     /**
@@ -1903,6 +1983,7 @@ class RestController extends \CI_Controller
                 'WWW-Authenticate: Digest realm="'.$rest_realm
                 .'", qop="auth", nonce="'.$nonce
                 .'", opaque="'.md5($rest_realm).'"'
+                .($this->digest_nonce_stale ? ', stale=true' : '')
             );
         }
 
@@ -1930,11 +2011,9 @@ class RestController extends \CI_Controller
             return false;
         }
 
-        $payload['rtime'] = $this->_end_rtime - $this->_start_rtime;
-
         return $this->rest->db->update(
             $this->config->item('rest_logs_table'),
-            $payload,
+            ['rtime' => $this->_end_rtime - $this->_start_rtime],
             [
                 'id' => $this->_insert_id,
             ]
@@ -1956,11 +2035,9 @@ class RestController extends \CI_Controller
             return false;
         }
 
-        $payload['response_code'] = $http_code;
-
         return $this->rest->db->update(
             $this->config->item('rest_logs_table'),
-            $payload,
+            ['response_code' => $http_code],
             [
                 'id' => $this->_insert_id,
             ]
@@ -2028,8 +2105,11 @@ class RestController extends \CI_Controller
                 $origin = '';
             }
 
+            // The response now depends on the Origin header, so caches must not share it across origins
+            header('Vary: Origin', false);
+
             // If the origin domain is in the allowed_cors_origins list, then add the Access Control headers
-            if (in_array($origin, $this->config->item('allowed_cors_origins'))) {
+            if ($origin !== '' && in_array($origin, (array) $this->config->item('allowed_cors_origins'), true)) {
                 header('Access-Control-Allow-Origin: '.$origin);
                 header('Access-Control-Allow-Headers: '.$allowed_headers);
                 header('Access-Control-Allow-Methods: '.$allowed_methods);
