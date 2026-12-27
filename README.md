@@ -3,7 +3,7 @@
 A fully RESTful server implementation for CodeIgniter 3 using one library, one config file and one controller.
 
 > [!IMPORTANT]
-> I have published the first "beta" of codeigniter-restserver 4.  See the "development" branch.  Please be sure to note the system requirments.
+> I have published the first "beta" of codeigniter-restserver 4.  See the "development" branch.  Please be sure to note the system requirements.
 
 ## Requirements
 
@@ -18,19 +18,7 @@ composer require chriskacerguis/codeigniter-restserver
 
 ## Usage
 
-CodeIgniter Rest Server is available on [Packagist](https://packagist.org/packages/chriskacerguis/codeigniter-restserver) (using semantic versioning), and installation via composer is the recommended way to install Codeigniter Rest Server. Just add this line to your `composer.json` file:
-
-```json
-"chriskacerguis/codeigniter-restserver": "^3.1"
-```
-
-or run
-
-```sh
-composer require chriskacerguis/codeigniter-restserver
-```
-
-Note that you will need to copy `rest.php` to your `config` directory (e.g. `application/config`)
+Copy `vendor/chriskacerguis/codeigniter-restserver/src/rest.php` to your `config` directory (e.g. `application/config`).
 
 Step 1: Add this to your controller (should be before any of your code)
 
@@ -127,7 +115,7 @@ class MY_REST_Controller extends RestController
     {
         parent::__construct();
         // This can be the library's chriskacerguis\RestServer\Format
-        // or your own custom overloaded Format class (see bellow)
+        // or your own custom overloaded Format class (see below)
         $this->format = new Format();
     }
 }
@@ -161,4 +149,25 @@ class Format extends RestServerFormat
         return $data;
     }
 }
+```
+
+## Code layout
+
+| Path | Purpose |
+|---|---|
+| `src/RestController.php` | The controller to extend: request lifecycle, dispatch and responses |
+| `src/Traits/` | The controller's parts, one per concern: authentication, API keys, logging, CORS, request parsing and input |
+| `src/Format.php` | Converts data to and from JSON, XML, CSV and other formats |
+| `src/rest.php` | Default configuration, to be copied into your application |
+| `language/` | Translated error messages |
+| `tests/` | PHPUnit tests, with a small CodeIgniter application in `tests/app/` |
+
+## Running the tests
+
+The tests need `php-cgi` and the `sqlite3` extension. Coverage also needs the `pcov` extension and PHP 7.3 or greater.
+
+```sh
+composer install
+composer test
+composer coverage
 ```

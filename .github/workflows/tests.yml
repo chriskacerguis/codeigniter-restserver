@@ -1,0 +1,58 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.2', '7.4', '8.1', '8.3', '8.4', '8.5']
+        include:
+          - php: '8.4'
+            coverage: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, simplexml, sqlite3
+          coverage: ${{ matrix.coverage && 'pcov' || 'none' }}
+
+      - run: composer validate --strict
+
+      - run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Run the tests
+        if: ${{ !matrix.coverage }}
+        run: composer test
+
+      - name: Run the tests with coverage
+        if: ${{ matrix.coverage }}
+        run: composer coverage -- --coverage-clover coverage.xml
+
+      - name: Require 100% line coverage
+        if: ${{ matrix.coverage }}
+        run: |
+          # shellcheck disable=SC2016 # the variables are PHP's, not the shell's
+          php -r '
+            $m = simplexml_load_file("coverage.xml")->project->metrics;
+            echo "$m[coveredstatements] of $m[statements] lines covered\n";
+            exit((int) $m["statements"] > 0 && (int) $m["coveredstatements"] === (int) $m["statements"] ? 0 : 1);
+          '

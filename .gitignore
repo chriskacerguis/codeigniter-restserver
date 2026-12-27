@@ -1,3 +1,5 @@
 .DS_Store
 vendor
 .idea
+composer.lock
+.phpunit.result.cache
