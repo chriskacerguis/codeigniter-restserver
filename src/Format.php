@@ -495,6 +495,17 @@ class Format
             return [];
         }
 
+        // That check only works on ASCII-compatible text, so refuse encodings that could hide a DOCTYPE
+        // from it (e.g. UTF-16, UTF-7 or EBCDIC)
+        $xml_start = ltrim(strncmp($data, "\xEF\xBB\xBF", 3) === 0 ? substr($data, 3) : $data);
+        if ($xml_start === '' || $xml_start[0] !== '<' || strpos($data, "\0") !== false) {
+            return [];
+        }
+        if (preg_match('/^<\?xml\s[^>]*?encoding\s*=\s*["\']([^"\']*)["\']/i', $xml_start, $matches) &&
+            !preg_match('/^(utf-?8|us-ascii|ascii|iso-8859-\d{1,2}|windows-125\d)$/i', $matches[1])) {
+            return [];
+        }
+
         // Malformed client input should not raise PHP warnings
         $previous = libxml_use_internal_errors(true);
         $xml = simplexml_load_string($data, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET);

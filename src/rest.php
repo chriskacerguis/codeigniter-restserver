@@ -52,7 +52,7 @@ $config['rest_supported_formats'] = [
     'array',
     'csv',
     'html',
-    'jsonp',
+    // 'jsonp', // lets any website read responses, see 'rest_default_format' above
     'php',
     'serialized',
     'xml',
@@ -196,10 +196,11 @@ $config['auth_library_function'] = '';
 |           $config['auth_override_class_method']['deals']['view'] = 'none';
 |           $config['auth_override_class_method']['deals']['insert'] = 'digest';
 |           $config['auth_override_class_method']['accounts']['user'] = 'basic';
-|           $config['auth_override_class_method']['dashboard']['*'] = 'none|digest|basic';
+|           $config['auth_override_class_method']['dashboard']['*'] = 'basic';
 |
 | Here 'deals', 'accounts' and 'dashboard' are controller names, 'view', 'insert' and 'user' are methods within. An asterisk may also be used to specify an authentication method for an entire classes methods. Ex: $config['auth_override_class_method']['dashboard']['*'] = 'basic'; (NOTE: leave off the '_get' or '_post' from the end of the method name)
-| Acceptable values are; 'none', 'digest', 'basic', 'session' and 'whitelist'.
+| Acceptable values are; 'none', 'digest', 'basic', 'session' and 'whitelist'. Requests are refused if any other value is set.
+| An override replaces the API key check as well as 'rest_auth' for that class/method.
 |
 */
 // $config['auth_override_class_method']['deals']['view'] = 'none';
@@ -251,7 +252,7 @@ $config['rest_valid_logins'] = [];
 | 1. Set to TRUE and select an auth option for extreme security (client's IP
 |    address must be in white-list and they must also log in)
 | 2. Set to TRUE with auth set to FALSE to allow White-listed IPs access with no login
-| 3. Set to FALSE but set 'auth_override_class_method' to 'white-list' to
+| 3. Set to FALSE but set 'auth_override_class_method' to 'whitelist' to
 |    restrict certain methods to IPs in your white-list
 |
 */
@@ -262,7 +263,8 @@ $config['rest_ip_whitelist_enabled'] = false;
 | REST Handle Exceptions
 |--------------------------------------------------------------------------
 |
-| Handle exceptions caused by the controller
+| Handle exceptions caused by the controller. The exception is logged, and its
+| details are only sent to the client when PHP's display_errors is on
 |
 */
 $config['rest_handle_exceptions'] = true;
@@ -344,15 +346,23 @@ $config['rest_keys_table'] = 'keys';
 |   CREATE TABLE `keys` (
 |       `id` INT(11) NOT NULL AUTO_INCREMENT,
 |       `user_id` INT(11) NOT NULL,
-|       `key` VARCHAR(40) NOT NULL,
+|       `key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL,
 |       `level` INT(2) NOT NULL,
 |       `ignore_limits` TINYINT(1) NOT NULL DEFAULT '0',
 |       `is_private_key` TINYINT(1)  NOT NULL DEFAULT '0',
 |       `ip_addresses` TEXT NULL DEFAULT NULL,
 |       `date_created` INT(11) NOT NULL,
-|       `expires` INT(11) NOT NULL
+|       `expires` INT(11) NOT NULL,
 |       PRIMARY KEY (`id`)
 |   ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+|
+| API key columns must use a binary collation. To update existing MySQL / MariaDB
+| tables (keep your own column length if it differs, and skip tables you don't use):
+|   ALTER TABLE `keys` MODIFY `key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL;
+|   ALTER TABLE `logs` MODIFY `api_key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL;
+|   ALTER TABLE `access` MODIFY `key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL DEFAULT '';
+|   ALTER TABLE `limits` MODIFY `api_key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL;
+| Keys are then case-sensitive.
 |
 | For PostgreSQL
 |   CREATE TABLE keys (
@@ -447,7 +457,7 @@ $config['rest_key_name'] = 'X-API-KEY';
 | $this->method array for each controller
 |
 | The logged parameters include the request headers. Credentials (Authorization,
-| Cookie, the API key header, 'password') are replaced with [REDACTED]; add more
+| Cookie, the API key header, 'password', 'token' etc.) are replaced with [REDACTED]; add more
 | names to $this->log_redacted_params in your controller if needed.
 |
 | Default table schema:
@@ -456,7 +466,7 @@ $config['rest_key_name'] = 'X-API-KEY';
 |       `uri` VARCHAR(255) NOT NULL,
 |       `method` VARCHAR(6) NOT NULL,
 |       `params` TEXT DEFAULT NULL,
-|       `api_key` VARCHAR(40) NOT NULL,
+|       `api_key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL,
 |       `ip_address` VARCHAR(45) NOT NULL,
 |       `time` INT(11) NOT NULL,
 |       `rtime` FLOAT DEFAULT NULL,
@@ -504,7 +514,7 @@ $config['rest_logs_table'] = 'logs';
 | Default table schema:
 |   CREATE TABLE `access` (
 |       `id` INT(11) unsigned NOT NULL AUTO_INCREMENT,
-|       `key` VARCHAR(40) NOT NULL DEFAULT '',
+|       `key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL DEFAULT '',
 |       `all_access` TINYINT(1) NOT NULL DEFAULT '0',
 |       `controller` VARCHAR(50) NOT NULL DEFAULT '',
 |       `date_created` DATETIME DEFAULT NULL,
@@ -577,7 +587,7 @@ $config['rest_logs_json_params'] = false;
 |       `uri` VARCHAR(255) NOT NULL,
 |       `count` INT(10) NOT NULL,
 |       `hour_started` INT(11) NOT NULL,
-|       `api_key` VARCHAR(40) NOT NULL,
+|       `api_key` VARCHAR(40) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL,
 |       PRIMARY KEY (`id`)
 |   ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 |
@@ -711,7 +721,7 @@ $config['allow_any_cors_domain'] = false;
 | Used if $config['check_cors'] is set to TRUE and $config['allow_any_cors_domain']
 | is set to FALSE. Set all the allowable domains within the array
 |
-| e.g. $config['allowed_origins'] = ['http://www.example.com', 'https://spa.example.com']
+| e.g. $config['allowed_cors_origins'] = ['http://www.example.com', 'https://spa.example.com']
 |
 */
 $config['allowed_cors_origins'] = [];

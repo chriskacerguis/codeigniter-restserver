@@ -219,7 +219,10 @@ class RestController extends \CI_Controller
      *
      * @var array
      */
-    protected $log_redacted_params = ['Authorization', 'Proxy-Authorization', 'Authentication', 'Cookie', 'password'];
+    protected $log_redacted_params = [
+        'Authorization', 'Proxy-Authorization', 'Authentication', 'Cookie', 'password', 'passwd', 'pwd',
+        'token', 'access_token', 'refresh_token', 'client_secret', 'secret', 'api_key',
+    ];
 
     private $is_valid_request = true;
 
@@ -410,9 +413,23 @@ class RestController extends \CI_Controller
             $this->rest->db = $this->db;
         }
 
+        // Refuse plain HTTP before asking for, or checking, any credentials
+        if ($this->config->item('force_https') && $this->request->ssl === false) {
+            $this->response([
+                $this->config->item('rest_status_field_name')  => false,
+                $this->config->item('rest_message_field_name') => $this->lang->line('text_rest_unsupported'),
+            ], self::HTTP_FORBIDDEN);
+        }
+
         // Check if there is a specific auth type for the current class/method
         // _auth_override_check could exit so we need $this->rest->db initialized before
         $this->auth_override = $this->_auth_override_check();
+
+        // The global whitelist applies whichever login type is used, including none at all.
+        // Only an explicit auth override for the class/method takes precedence
+        if ($this->config->item('rest_ip_whitelist_enabled') && $this->auth_override === false) {
+            $this->_check_whitelist_auth();
+        }
 
         // Checking for keys? GET TO WorK!
         // Skip keys test for $config['auth_override_class_method']['class'['method'] = 'none'
@@ -433,8 +450,11 @@ class RestController extends \CI_Controller
         if ($this->auth_override === false &&
             (!($this->config->item('rest_enable_keys') && $this->_allow === true) ||
                 ($this->config->item('allow_auth_and_keys') === true && $this->_allow === true))) {
-            $rest_auth = strtolower($this->config->item('rest_auth'));
+            $rest_auth = strtolower((string) $this->config->item('rest_auth'));
             switch ($rest_auth) {
+                case '':
+                case 'none':
+                    break;
                 case 'basic':
                     $this->_prepare_basic_auth();
                     break;
@@ -444,6 +464,8 @@ class RestController extends \CI_Controller
                 case 'session':
                     $this->_check_php_session();
                     break;
+                default:
+                    $this->_deny_unknown_auth($rest_auth);
             }
         }
     }
@@ -505,20 +527,20 @@ class RestController extends \CI_Controller
         }
 
         // Remove the supported format from the function name e.g. index.json => index
-        $object_called = preg_replace('/^(.*)\.(?:'.implode('|', array_keys($this->_supported_formats)).')$/', '$1', $object_called);
+        $object_called = $this->_strip_format_extension($object_called);
 
-        $controller_method = $object_called.'_'.$this->request->method;
         // Does this method exist? If not, try executing an index method
-        if (!method_exists($this, $controller_method)) {
-            $controller_method = 'index_'.$this->request->method;
+        $controller_method = $this->_find_handler($object_called.'_'.$this->request->method);
+        if ($controller_method === null) {
+            $controller_method = $this->_find_handler('index_'.$this->request->method);
             array_unshift($arguments, $object_called);
         }
 
         // Do we want to log this method (if allowed by config)?
-        $log_method = !(isset($this->methods[$controller_method]['log']) && $this->methods[$controller_method]['log'] === false);
+        $log_method = $this->_method_setting($controller_method, 'log') !== false;
 
         // Use keys for this method?
-        $use_key = !(isset($this->methods[$controller_method]['key']) && $this->methods[$controller_method]['key'] === false);
+        $use_key = $this->_method_setting($controller_method, 'key') !== false;
 
         // They provided a key, but it wasn't valid, so get them out of here
         if ($this->config->item('rest_enable_keys') && $use_key && $this->_allow === false) {
@@ -550,7 +572,7 @@ class RestController extends \CI_Controller
         }
 
         // Sure it exists, but can they do anything with it?
-        if (!method_exists($this, $controller_method)) {
+        if ($controller_method === null) {
             $this->response([
                 $this->config->item('rest_status_field_name')  => false,
                 $this->config->item('rest_message_field_name') => $this->lang->line('text_rest_unknown_method'),
@@ -566,7 +588,7 @@ class RestController extends \CI_Controller
             }
 
             // If no level is set use 0, they probably aren't using permissions
-            $level = isset($this->methods[$controller_method]['level']) ? $this->methods[$controller_method]['level'] : 0;
+            $level = $this->_method_setting($controller_method, 'level') ?? 0;
 
             // If no level is set, or it is lower than/equal to the key's level
             $authorized = $level <= $this->rest->level;
@@ -602,10 +624,85 @@ class RestController extends \CI_Controller
                 throw $ex;
             }
 
-            // If the method doesn't exist, then the error will be caught and an error response shown
             $_error = &load_class('Exceptions', 'core');
-            $_error->show_exception($ex);
+            $_error->log_exception('error', 'Exception: '.$ex->getMessage(), $ex->getFile(), $ex->getLine());
+
+            // Only show the message, file names and backtrace where PHP is configured to display errors
+            if (filter_var(ini_get('display_errors'), FILTER_VALIDATE_BOOLEAN) || in_array(strtolower((string) ini_get('display_errors')), ['stdout', 'stderr'], true)) {
+                set_status_header(self::HTTP_INTERNAL_ERROR);
+                $_error->show_exception($ex);
+
+                return;
+            }
+
+            $this->response([
+                $this->config->item('rest_status_field_name')  => false,
+                $this->config->item('rest_message_field_name') => 'Internal server error',
+            ], self::HTTP_INTERNAL_ERROR);
         }
+    }
+
+    /**
+     * Remove a supported format from the end of a method name e.g. index.json => index.
+     *
+     * @param string $name
+     *
+     * @return string
+     */
+    private function _strip_format_extension($name)
+    {
+        return preg_replace('/^(.*)\.(?:'.implode('|', array_keys($this->_supported_formats)).')$/', '$1', $name);
+    }
+
+    /**
+     * Find the public method that handles a request.
+     *
+     * PHP method names are case-insensitive but config lookups are not, so the name is returned exactly
+     * as declared. Otherwise /api/USERS would run users_get() without the rules configured for it.
+     *
+     * @param string $name e.g. 'users_get'
+     *
+     * @return string|null The declared method name, or NULL if there is no such public method
+     */
+    private function _find_handler($name)
+    {
+        if (!method_exists($this, $name)) {
+            return null;
+        }
+
+        $method = new \ReflectionMethod($this, $name);
+
+        return $method->isPublic() ? $method->getName() : null;
+    }
+
+    /**
+     * Read a setting from $this->methods, ignoring the case of the method name.
+     *
+     * @param string|null $controller_method e.g. 'users_get'
+     * @param string      $setting           'level', 'limit', 'time', 'log' or 'key'
+     *
+     * @return mixed|null NULL if it is not set
+     */
+    private function _method_setting($controller_method, $setting)
+    {
+        return $this->_lookup($this->_lookup($this->methods, $controller_method), $setting);
+    }
+
+    /**
+     * Case-insensitive array lookup. An exact match is preferred.
+     *
+     * @param mixed       $array
+     * @param string|null $key
+     *
+     * @return mixed|null NULL if $array is not an array or has no such key
+     */
+    private function _lookup($array, $key)
+    {
+        if (!is_array($array) || $key === null) {
+            return null;
+        }
+
+        return $array[$key] ?? array_change_key_case($array, CASE_LOWER)[strtolower($key)] ?? null;
     }
 
     /**
@@ -658,6 +755,7 @@ class RestController extends \CI_Controller
                 // If an array or object, then parse as a json, so as to be a 'string'
                 if (is_array($data) || is_object($data)) {
                     $data = Format::factory($data)->to_json();
+                    $this->output->set_content_type('application/json', strtolower((string) $this->config->item('charset')));
                 }
 
                 // Format is not supported, so output the raw data as a string
@@ -861,8 +959,9 @@ class RestController extends \CI_Controller
         // Find the key from server or arguments
         $key = isset($this->_args[$api_key_variable]) ? $this->_args[$api_key_variable] : $this->input->server($key_name);
 
-        // A key must be a non-empty string; arrays (e.g. ?X-API-KEY[]=a) would otherwise reach the query builder
-        if (is_string($key) && $key !== '') {
+        // Only look up well-formed keys: a string of 1 to 255 printable ASCII characters, without spaces.
+        // Anything else (including arrays, e.g. ?X-API-KEY[]=a) is rejected before it reaches the database
+        if (is_string($key) && preg_match('/\A[\x21-\x7E]{1,255}\z/', $key) === 1) {
             $this->rest->key = $key;
 
             if (!($row = $this->rest->db->where($this->config->item('rest_key_column'), $key)->get($this->config->item('rest_keys_table'))->row())) {
@@ -959,7 +1058,7 @@ class RestController extends \CI_Controller
             ->insert(
                 $this->config->item('rest_logs_table'),
                 [
-                    'uri'        => $this->uri->uri_string(),
+                    'uri'        => $this->_redact_log_uri($this->uri->uri_string()),
                     'method'     => $this->request->method,
                     'params'     => $params ? ($this->config->item('rest_logs_json_params') === true ? json_encode($params) : serialize($params)) : null,
                     'api_key'    => isset($this->rest->key) ? $this->rest->key : '',
@@ -990,18 +1089,61 @@ class RestController extends \CI_Controller
             return $params;
         }
 
-        $sensitive = array_map('strtolower', array_merge(
-            $this->log_redacted_params,
-            [(string) $this->config->item('rest_key_name')]
-        ));
+        $sensitive = $this->_sensitive_log_names();
 
         foreach ($params as $name => $value) {
-            if (in_array(strtolower((string) $name), $sensitive, true)) {
+            if (in_array($this->_normalize_log_name($name), $sensitive, true)) {
                 $params[$name] = '[REDACTED]';
+            } elseif (is_array($value)) {
+                $params[$name] = $this->_redact_log_params($value);
             }
         }
 
         return $params;
+    }
+
+    /**
+     * Replace credentials passed as URI segments, e.g. /api/users/X-API-KEY/secret.
+     *
+     * @param string $uri
+     *
+     * @return string
+     */
+    private function _redact_log_uri($uri)
+    {
+        $segments = explode('/', $uri);
+        $sensitive = $this->_sensitive_log_names();
+
+        foreach ($segments as $i => $segment) {
+            if ($i > 0 && in_array($this->_normalize_log_name($segments[$i - 1]), $sensitive, true)) {
+                $segments[$i] = '[REDACTED]';
+            }
+        }
+
+        return implode('/', $segments);
+    }
+
+    /**
+     * @return array Normalized names whose values must not be logged
+     */
+    private function _sensitive_log_names()
+    {
+        return array_map([$this, '_normalize_log_name'], array_merge(
+            $this->log_redacted_params,
+            [(string) $this->config->item('rest_key_name')]
+        ));
+    }
+
+    /**
+     * Header names reach PHP with - and _ interchanged, so they are treated as the same.
+     *
+     * @param string|int $name
+     *
+     * @return string
+     */
+    private function _normalize_log_name($name)
+    {
+        return str_replace('-', '_', strtolower((string) $name));
     }
 
     /**
@@ -1045,15 +1187,14 @@ class RestController extends \CI_Controller
                 break;
         }
 
-        if (isset($this->methods[$controller_method]['limit']) === false) {
+        // How many times can you get to this method in a defined time_limit (default: 1 hour)?
+        $limit = $this->_method_setting($controller_method, 'limit');
+        if ($limit === null) {
             // Everything is fine
             return true;
         }
 
-        // How many times can you get to this method in a defined time_limit (default: 1 hour)?
-        $limit = $this->methods[$controller_method]['limit'];
-
-        $time_limit = (isset($this->methods[$controller_method]['time']) ? $this->methods[$controller_method]['time'] : 3600); // 3600 = 60 * 60
+        $time_limit = $this->_method_setting($controller_method, 'time') ?? 3600; // 3600 = 60 * 60
 
         // Get data about a keys' usage and limit to one row
         $result = $this->rest->db
@@ -1109,23 +1250,41 @@ class RestController extends \CI_Controller
      */
     protected function _auth_override_check()
     {
-        $class = $this->router->class;
-        $method = $this->router->method;
         $http_method = $this->request->method;
 
-        $by_method = $this->config->item('auth_override_class_method');
-        $by_http_method = $this->config->item('auth_override_class_method_http');
+        // Match the rules against the method that will really run, resolved the same way as in _remap()
+        $requested = $this->_strip_format_extension($this->router->method);
+        $method = $requested;
+        if ($this->_find_handler($requested.'_'.$http_method) === null && $this->_find_handler('index_'.$http_method) !== null) {
+            $method = 'index';
+        }
 
-        // The first recognised override wins, checked in this order (same order as previous releases)
+        $by_method = $this->_lookup($this->config->item('auth_override_class_method'), $this->router->class);
+        $by_http_method = $this->_lookup($this->config->item('auth_override_class_method_http'), $this->router->class);
+
+        // The first override wins, checked in this order (same order as previous releases)
         $candidates = [
-            $by_method[$class]['*'] ?? null,
-            $by_method[$class][$method] ?? null,
-            $by_http_method[$class]['*'][$http_method] ?? null,
-            $by_http_method[$class][$method][$http_method] ?? null,
+            $this->_lookup($by_method, '*'),
+            $this->_lookup($by_method, $method),
+            $this->_lookup($this->_lookup($by_http_method, '*'), $http_method),
+            $this->_lookup($this->_lookup($by_http_method, $method), $http_method),
         ];
 
+        // A rule for the requested name still applies if index is about to run instead,
+        // but it must not open index up
+        if ($method !== $requested) {
+            foreach ([
+                $this->_lookup($by_method, $requested),
+                $this->_lookup($this->_lookup($by_http_method, $requested), $http_method),
+            ] as $auth_type) {
+                $candidates[] = $auth_type === 'none' ? null : $auth_type;
+            }
+        }
+
         foreach ($candidates as $auth_type) {
-            if (!empty($auth_type) && $this->_apply_auth_override($auth_type)) {
+            if (!empty($auth_type)) {
+                $this->_apply_auth_override($auth_type);
+
                 return true;
             }
         }
@@ -1138,32 +1297,47 @@ class RestController extends \CI_Controller
      *
      * @param string $auth_type One of 'none', 'basic', 'digest', 'session' or 'whitelist'
      *
-     * @return bool TRUE if the value is a known override and was applied; otherwise, FALSE
+     * @return void
      */
     private function _apply_auth_override($auth_type)
     {
         switch ($auth_type) {
             case 'none':
-                return true;
+                break;
             case 'basic':
                 $this->_prepare_basic_auth();
-
-                return true;
+                break;
             case 'digest':
                 $this->_prepare_digest_auth();
-
-                return true;
+                break;
             case 'session':
                 $this->_check_php_session();
-
-                return true;
+                break;
             case 'whitelist':
+            case 'white-list': // the spelling used by the config documentation in earlier releases
                 $this->_check_whitelist_auth();
-
-                return true;
+                break;
+            default:
+                $this->_deny_unknown_auth($auth_type);
         }
+    }
 
-        return false;
+    /**
+     * Refuse the request when the config names an authentication type that does not exist, so that a
+     * typing mistake cannot leave an endpoint unprotected.
+     *
+     * @param mixed $auth_type
+     *
+     * @return void
+     */
+    private function _deny_unknown_auth($auth_type)
+    {
+        log_message('error', 'Unknown REST authentication type in the config: '.json_encode($auth_type));
+
+        $this->response([
+            $this->config->item('rest_status_field_name')  => false,
+            $this->config->item('rest_message_field_name') => $this->lang->line('text_rest_unauthorized'),
+        ], self::HTTP_UNAUTHORIZED);
     }
 
     /**
@@ -1289,7 +1463,7 @@ class RestController extends \CI_Controller
     public function get($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_get_args;
+            return $this->_xss_clean($this->_get_args, $xss_clean);
         }
 
         return isset($this->_get_args[$key]) ? $this->_xss_clean($this->_get_args[$key], $xss_clean) : null;
@@ -1307,7 +1481,7 @@ class RestController extends \CI_Controller
     public function options($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_options_args;
+            return $this->_xss_clean($this->_options_args, $xss_clean);
         }
 
         return isset($this->_options_args[$key]) ? $this->_xss_clean($this->_options_args[$key], $xss_clean) : null;
@@ -1325,7 +1499,7 @@ class RestController extends \CI_Controller
     public function head($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_head_args;
+            return $this->_xss_clean($this->_head_args, $xss_clean);
         }
 
         return isset($this->_head_args[$key]) ? $this->_xss_clean($this->_head_args[$key], $xss_clean) : null;
@@ -1362,7 +1536,7 @@ class RestController extends \CI_Controller
     public function put($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_put_args;
+            return $this->_xss_clean($this->_put_args, $xss_clean);
         }
 
         return isset($this->_put_args[$key]) ? $this->_xss_clean($this->_put_args[$key], $xss_clean) : null;
@@ -1380,7 +1554,7 @@ class RestController extends \CI_Controller
     public function delete($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_delete_args;
+            return $this->_xss_clean($this->_delete_args, $xss_clean);
         }
 
         return isset($this->_delete_args[$key]) ? $this->_xss_clean($this->_delete_args[$key], $xss_clean) : null;
@@ -1398,7 +1572,7 @@ class RestController extends \CI_Controller
     public function patch($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_patch_args;
+            return $this->_xss_clean($this->_patch_args, $xss_clean);
         }
 
         return isset($this->_patch_args[$key]) ? $this->_xss_clean($this->_patch_args[$key], $xss_clean) : null;
@@ -1416,7 +1590,7 @@ class RestController extends \CI_Controller
     public function query($key = null, $xss_clean = null)
     {
         if ($key === null) {
-            return $this->_query_args;
+            return $this->_xss_clean($this->_query_args, $xss_clean);
         }
 
         return isset($this->_query_args[$key]) ? $this->_xss_clean($this->_query_args[$key], $xss_clean) : null;
@@ -1631,7 +1805,8 @@ class RestController extends \CI_Controller
      */
     protected function _check_login($username = null, $password = false)
     {
-        if (!is_string($username) || $username === '') {
+        // Control characters are not allowed in usernames (RFC 7617) and could forge log lines
+        if (!is_string($username) || $username === '' || preg_match('/[\x00-\x1F\x7F]/', $username)) {
             return false;
         }
 
@@ -1704,8 +1879,8 @@ class RestController extends \CI_Controller
         // Get the auth_source config item
         $key = $this->config->item('auth_source');
 
-        // If false, then the user isn't logged in
-        if (!$this->session->userdata($key)) {
+        // If false, then the user isn't logged in. Without a name, userdata() would return the whole session
+        if (!is_string($key) || $key === '' || !$this->session->userdata($key)) {
             // Display an error response
             $this->response([
                 $this->config->item('rest_status_field_name')  => false,
@@ -1742,8 +1917,9 @@ class RestController extends \CI_Controller
             }
         }
 
-        // Check if the user is logged into the system
-        if ($this->_check_login($username, $password) === false) {
+        // Check if the user is logged into the system. Anything but a positive answer is a failure:
+        // an authentication library may well return NULL or 0 for an unknown user
+        if (!$this->_check_login($username, $password)) {
             $this->_force_login();
         }
     }
@@ -1972,7 +2148,7 @@ class RestController extends \CI_Controller
      */
     protected function _force_login($nonce = '')
     {
-        $rest_auth = strtolower($this->config->item('rest_auth'));
+        $rest_auth = strtolower((string) $this->config->item('rest_auth'));
         $rest_realm = $this->config->item('rest_realm');
         if ($rest_auth === 'basic') {
             // See http://tools.ietf.org/html/rfc2617#page-5
